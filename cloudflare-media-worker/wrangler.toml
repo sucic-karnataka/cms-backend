@@ -1,0 +1,26 @@
+name              = "cms-media"
+main              = "index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+SITE_URL      = "https://sucic-karnataka.github.io"
+ADMIN_URL     = "https://admin-sucic-karnataka.pages.dev"
+R2_PUBLIC_URL = "https://pub-9e8dfdab94894b3586fae2b60190fd52.r2.dev"
+# DEV_ORIGIN: set to "http://localhost:5173" only for local dev; leave unset in production
+# DEV_ORIGIN = "http://localhost:5173"
+
+# Uploads go through the Worker via the MEDIA_BUCKET binding — no R2 API credentials needed.
+
+# Deploy steps:
+#   npx wrangler deploy
+
+# Uses the same D1 database as all other CMS workers (admins table for auth)
+[[d1_databases]]
+binding       = "DB"
+database_name = "cms"
+database_id   = "8d0b7094-9988-4824-9839-ca679e727ac5"
+
+# R2 bucket binding (upload, list, delete)
+[[r2_buckets]]
+binding     = "MEDIA_BUCKET"
+bucket_name = "cms-media"
