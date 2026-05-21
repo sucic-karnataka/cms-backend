@@ -57,19 +57,26 @@ async function validateAdminToken(ghToken, env) {
   const enc     = new TextEncoder();
   const hashBuf = await crypto.subtle.digest('SHA-256', enc.encode(ghToken));
   const hashHex = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
-  const cacheKey = new Request(`https://internal-admin-auth-cache/${hashHex}`);
+  const cacheKey = new Request(`https://internal-media-auth-cache/${hashHex}`);
   const cache    = caches.default;
   const cached   = await cache.match(cacheKey);
   if (cached) {
     const text = await cached.text();
-    return text === 'none' ? null : text;
+    if (text === 'none') return null;
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && parsed.role ? String(parsed.role).trim().toLowerCase() : null;
+    } catch {
+      return String(text).trim().toLowerCase();
+    }
   }
 
   async function storeResult(role) {
-    await cache.put(cacheKey, new Response(role ?? 'none', {
+    const normalizedRole = role ? String(role).trim().toLowerCase() : null;
+    await cache.put(cacheKey, new Response(normalizedRole ?? 'none', {
       headers: { 'Cache-Control': 'public, max-age=300' },
     }));
-    return role;
+    return normalizedRole;
   }
 
   try {
@@ -82,11 +89,12 @@ async function validateAdminToken(ghToken, env) {
     });
     if (!userRes.ok) return storeResult(null);
     const { login } = await userRes.json();
-    if (!login) return storeResult(null);
+    const normalizedLogin = String(login || '').trim().toLowerCase();
+    if (!normalizedLogin) return storeResult(null);
 
     const row = await env.DB.prepare(
       'SELECT role FROM admins WHERE github_login = ?'
-    ).bind(login).first();
+    ).bind(normalizedLogin).first();
 
     return storeResult(row ? row.role : null);
   } catch {
@@ -225,8 +233,9 @@ async function uploadMedia(request, env) {
 
 async function deleteMedia(key, role, request, env) {
   const origin = request.headers.get('Origin') || '';
+  const normalizedRole = String(role || '').trim().toLowerCase();
 
-  if (!['owner', 'moderator'].includes(role)) {
+  if (!['owner', 'moderator'].includes(normalizedRole)) {
     return jsonErr('Forbidden: only owner or moderator can delete media.', 403, origin, env);
   }
 
@@ -266,7 +275,14 @@ export default {
       return uploadMedia(request, env);
     }
 
-    // DELETE /media/:key
+    // DELETE /media?key=YYYY/MM/file.ext
+    // Prefer query parameter because media keys contain slashes, which are
+    // fragile when packed into a path segment across proxies and URL decoders.
+    if ((path === '/media' || path === '/media/') && request.method === 'DELETE') {
+      return deleteMedia(url.searchParams.get('key') || '', role, request, env);
+    }
+
+    // DELETE /media/:key legacy fallback
     const deleteMatch = path.match(/^\/media\/(.+)$/);
     if (deleteMatch && request.method === 'DELETE') {
       return deleteMedia(decodeURIComponent(deleteMatch[1]), role, request, env);
