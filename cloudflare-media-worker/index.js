@@ -65,18 +65,29 @@ async function validateAdminToken(ghToken, env) {
     if (text === 'none') return null;
     try {
       const parsed = JSON.parse(text);
-      return parsed && parsed.role ? String(parsed.role).trim().toLowerCase() : null;
+      if (parsed?.role && parsed?.login) {
+        return {
+          role:  String(parsed.role).trim().toLowerCase(),
+          login: String(parsed.login).trim().toLowerCase(),
+        };
+      }
     } catch {
-      return String(text).trim().toLowerCase();
+      // Legacy cache entries stored only the role. Revalidate so uploads can
+      // include uploader metadata immediately after this deploy.
     }
   }
 
-  async function storeResult(role) {
-    const normalizedRole = role ? String(role).trim().toLowerCase() : null;
-    await cache.put(cacheKey, new Response(normalizedRole ?? 'none', {
+  async function storeResult(admin) {
+    const normalizedAdmin = admin?.role && admin?.login
+      ? {
+          role:  String(admin.role).trim().toLowerCase(),
+          login: String(admin.login).trim().toLowerCase(),
+        }
+      : null;
+    await cache.put(cacheKey, new Response(normalizedAdmin ? JSON.stringify(normalizedAdmin) : 'none', {
       headers: { 'Cache-Control': 'public, max-age=300' },
     }));
-    return normalizedRole;
+    return normalizedAdmin;
   }
 
   try {
@@ -96,7 +107,7 @@ async function validateAdminToken(ghToken, env) {
       'SELECT role FROM admins WHERE github_login = ?'
     ).bind(normalizedLogin).first();
 
-    return storeResult(row ? row.role : null);
+    return storeResult(row ? { role: row.role, login: normalizedLogin } : null);
   } catch {
     return null;
   }
@@ -169,7 +180,7 @@ async function listMedia(request, env) {
   const prefix = rawPrefix;
   const cursor = url.searchParams.get('cursor')  || undefined;
 
-  const listed = await env.MEDIA_BUCKET.list({ prefix, cursor, limit: 200 });
+  const listed = await env.MEDIA_BUCKET.list({ prefix, cursor, limit: 200, include: ['customMetadata'] });
 
   const objects = listed.objects.map(obj => ({
     key:          obj.key,
@@ -177,6 +188,7 @@ async function listMedia(request, env) {
     sizeFormatted: formatBytes(obj.size),
     uploaded:     obj.uploaded,
     publicUrl:    `${env.R2_PUBLIC_URL}/${obj.key}`,
+    uploadedBy:   obj.customMetadata?.uploadedBy || null,
   }));
 
   return jsonOk({
@@ -190,7 +202,7 @@ async function listMedia(request, env) {
 // Route: POST /media/upload — receive file via FormData, store via R2 binding
 // ---------------------------------------------------------------------------
 
-async function uploadMedia(request, env) {
+async function uploadMedia(request, env, admin) {
   const origin = request.headers.get('Origin') || '';
 
   let formData;
@@ -219,11 +231,13 @@ async function uploadMedia(request, env) {
 
   await env.MEDIA_BUCKET.put(key, await file.arrayBuffer(), {
     httpMetadata: { contentType },
+    customMetadata: { uploadedBy: admin.login },
   });
 
   return jsonOk({
     publicUrl: `${env.R2_PUBLIC_URL}/${key}`,
     key,
+    uploadedBy: admin.login,
   }, origin, env);
 }
 
@@ -231,9 +245,9 @@ async function uploadMedia(request, env) {
 // Route: DELETE /media/:key — delete an object (owner/moderator only)
 // ---------------------------------------------------------------------------
 
-async function deleteMedia(key, role, request, env) {
+async function deleteMedia(key, admin, request, env) {
   const origin = request.headers.get('Origin') || '';
-  const normalizedRole = String(role || '').trim().toLowerCase();
+  const normalizedRole = String(admin?.role || '').trim().toLowerCase();
 
   if (!['owner', 'moderator'].includes(normalizedRole)) {
     return jsonErr('Forbidden: only owner or moderator can delete media.', 403, origin, env);
@@ -267,25 +281,25 @@ export default {
     }
 
     // All routes require auth
-    const role = await requireAdmin(request, env);
-    if (!role) return jsonErr('Unauthorized.', 401, origin, env);
+    const admin = await requireAdmin(request, env);
+    if (!admin) return jsonErr('Unauthorized.', 401, origin, env);
 
     // POST /media/upload
     if (path === '/media/upload' && request.method === 'POST') {
-      return uploadMedia(request, env);
+      return uploadMedia(request, env, admin);
     }
 
     // DELETE /media?key=YYYY/MM/file.ext
     // Prefer query parameter because media keys contain slashes, which are
     // fragile when packed into a path segment across proxies and URL decoders.
     if ((path === '/media' || path === '/media/') && request.method === 'DELETE') {
-      return deleteMedia(url.searchParams.get('key') || '', role, request, env);
+      return deleteMedia(url.searchParams.get('key') || '', admin, request, env);
     }
 
     // DELETE /media/:key legacy fallback
     const deleteMatch = path.match(/^\/media\/(.+)$/);
     if (deleteMatch && request.method === 'DELETE') {
-      return deleteMedia(decodeURIComponent(deleteMatch[1]), role, request, env);
+      return deleteMedia(decodeURIComponent(deleteMatch[1]), admin, request, env);
     }
 
     // GET /media

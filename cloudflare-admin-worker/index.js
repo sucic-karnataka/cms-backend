@@ -74,10 +74,11 @@ async function validateAdminToken(ghToken, env) {
     if (!userRes.ok) return storeResult(null);
     const { login } = await userRes.json();
     if (!login) return storeResult(null);
+    const github_login = String(login).trim().toLowerCase();
 
     const row = await env.DB.prepare(
       `SELECT role, section FROM admins WHERE github_login = ?`
-    ).bind(login).first();
+    ).bind(github_login).first();
 
     return storeResult(row ? { role: row.role, section: row.section || null } : null);
   } catch {
@@ -203,4 +204,3 @@ export default {
     }
   },
 };
-
