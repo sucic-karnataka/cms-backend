@@ -180,7 +180,7 @@ async function listMedia(request, env) {
   const prefix = rawPrefix;
   const cursor = url.searchParams.get('cursor')  || undefined;
 
-  const listed = await env.MEDIA_BUCKET.list({ prefix, cursor, limit: 200, include: ['customMetadata'] });
+  const listed = await env.MEDIA_BUCKET.list({ prefix, cursor, limit: 1000, include: ['customMetadata'] });
 
   const objects = listed.objects.map(obj => ({
     key:          obj.key,
