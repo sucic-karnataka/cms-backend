@@ -3,13 +3,92 @@
  */
 const supportedProviders = ['github', 'gitlab'];
 
-/**
- * Escape the given string for safe use in a regular expression.
- * @param {string} str - Original string.
- * @returns {string} Escaped string.
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions#escaping
- */
-const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const STATE_TTL_SECONDS = 600;
+
+const encodeBase64Url = (value) => {
+  const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+};
+
+const decodeBase64Url = (value) => {
+  const base64 = value.replaceAll('-', '+').replaceAll('_', '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
+  const binary = atob(base64);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+};
+
+const importStateKey = (secret) => globalThis.crypto.subtle.importKey(
+  'raw',
+  new TextEncoder().encode(secret),
+  { name: 'HMAC', hash: 'SHA-256' },
+  false,
+  ['sign', 'verify'],
+);
+
+const signState = async (payload, secret) => {
+  const encodedPayload = encodeBase64Url(JSON.stringify(payload));
+  const signature = await globalThis.crypto.subtle.sign(
+    'HMAC',
+    await importStateKey(secret),
+    new TextEncoder().encode(encodedPayload),
+  );
+  return `${encodedPayload}.${encodeBase64Url(signature)}`;
+};
+
+const verifyState = async (state, secret) => {
+  const [encodedPayload, encodedSignature, extra] = String(state || '').split('.');
+  if (!encodedPayload || !encodedSignature || extra) return null;
+
+  let signature;
+  try {
+    signature = decodeBase64Url(encodedSignature);
+  } catch {
+    return null;
+  }
+
+  const valid = await globalThis.crypto.subtle.verify(
+    'HMAC',
+    await importStateKey(secret),
+    signature,
+    new TextEncoder().encode(encodedPayload),
+  );
+  if (!valid) return null;
+
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(decodeBase64Url(encodedPayload)));
+    const age = Math.floor(Date.now() / 1000) - Number(payload.issuedAt);
+    if (age < -60 || age > STATE_TTL_SECONDS) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+};
+
+const allowedOriginForSite = (siteId, allowedDomains = '') => {
+  const normalizedSiteId = String(siteId || '').trim().toLowerCase();
+  if (!/^[a-z0-9.-]+$/.test(normalizedSiteId)) return null;
+
+  const allowed = allowedDomains
+    .split(',')
+    .map((domain) => domain.trim().toLowerCase())
+    .filter(Boolean);
+  return allowed.includes(normalizedSiteId) ? `https://${normalizedSiteId}` : null;
+};
+
+const serializeForScript = (value) => JSON.stringify(value)
+  .replaceAll('<', '\\u003c')
+  .replaceAll('>', '\\u003e')
+  .replaceAll('&', '\\u0026')
+  .replaceAll('\u2028', '\\u2028')
+  .replaceAll('\u2029', '\\u2029');
+
+const escapeHTML = (value) => String(value || '')
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;');
 
 /**
  * Output HTML response that communicates with the window opener.
@@ -21,29 +100,39 @@ const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * Sveltia CMS.
  * @returns {Response} Response with HTML.
  */
-const outputHTML = ({ provider = 'unknown', token, error, errorCode }) => {
+const outputHTML = ({ provider = 'unknown', token, error, errorCode, targetOrigin }) => {
   const state = error ? 'error' : 'success';
   const content = error ? { provider, error, errorCode } : { provider, token };
+  const message = `authorization:${provider}:${state}:${JSON.stringify(content)}`;
+  const statusText = error ? escapeHTML(error) : 'Completing sign-in&hellip;';
+  const scriptNonce = globalThis.crypto.randomUUID().replaceAll('-', '');
 
   return new Response(
     `
-<!doctype html><html><body><script>
+<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"></head>
+<body><p>${statusText}</p><script nonce="${scriptNonce}">
         (() => {
-          window.addEventListener('message', ({ data, origin }) => {
-            if (data === 'authorizing:${provider}') {
-              window.opener?.postMessage(
-                'authorization:${provider}:${state}:${JSON.stringify(content)}',
-                origin,
-              );
-            }
+          const targetOrigin = ${serializeForScript(targetOrigin || null)};
+          const opener = window.opener;
+          if (!opener || !targetOrigin) return;
+          window.addEventListener('message', (event) => {
+            if (event.source !== opener || event.origin !== targetOrigin) return;
+            if (event.data !== 'authorizing:${provider}') return;
+            opener.postMessage(${serializeForScript(message)}, targetOrigin);
+            window.close();
           });
-          window.opener?.postMessage('authorizing:${provider}', '*');
+          opener.postMessage('authorizing:${provider}', targetOrigin);
         })();
       </script></body></html>
   `,
     {
       headers: {
         'Content-Type': 'text/html;charset=UTF-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${scriptNonce}'; base-uri 'none'; frame-ancestors 'none'`,
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
         // Delete CSRF token
         'Set-Cookie': `csrf-token=deleted; HttpOnly; Max-Age=0; Path=/; SameSite=Lax; Secure`,
       },
@@ -74,19 +163,15 @@ const handleAuth = async (request, env) => {
     GITHUB_CLIENT_ID,
     GITHUB_CLIENT_SECRET,
     GITHUB_HOSTNAME = 'github.com',
+    GITHUB_SCOPE = 'public_repo read:user',
     GITLAB_CLIENT_ID,
     GITLAB_CLIENT_SECRET,
     GITLAB_HOSTNAME = 'gitlab.com',
+    OAUTH_STATE_SECRET,
   } = env;
 
-  // Check if the domain is whitelisted
-  if (
-    ALLOWED_DOMAINS &&
-    !ALLOWED_DOMAINS.split(/,/).some((str) =>
-      // Escape the input, then replace a wildcard for regex
-      (domain ?? '').match(new RegExp(`^${escapeRegExp(str.trim()).replace('\\*', '.+')}$`)),
-    )
-  ) {
+  const targetOrigin = allowedOriginForSite(domain, ALLOWED_DOMAINS);
+  if (!targetOrigin) {
     return outputHTML({
       provider,
       error: 'Your domain is not allowed to use the authenticator.',
@@ -94,8 +179,22 @@ const handleAuth = async (request, env) => {
     });
   }
 
-  // Generate a random string for CSRF protection
+  if (!OAUTH_STATE_SECRET) {
+    return outputHTML({
+      provider,
+      targetOrigin,
+      error: 'OAuth state signing is not configured.',
+      errorCode: 'MISCONFIGURED_STATE',
+    });
+  }
+
   const csrfToken = globalThis.crypto.randomUUID().replaceAll('-', '');
+  const state = await signState({
+    provider,
+    targetOrigin,
+    nonce: csrfToken,
+    issuedAt: Math.floor(Date.now() / 1000),
+  }, OAUTH_STATE_SECRET);
   let authURL = '';
 
   // GitHub
@@ -103,6 +202,7 @@ const handleAuth = async (request, env) => {
     if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
       return outputHTML({
         provider,
+        targetOrigin,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
       });
@@ -110,8 +210,9 @@ const handleAuth = async (request, env) => {
 
     const params = new URLSearchParams({
       client_id: GITHUB_CLIENT_ID,
-      scope: 'repo,user',
-      state: csrfToken,
+      redirect_uri: `${origin}/callback`,
+      scope: GITHUB_SCOPE,
+      state,
     });
 
     authURL = `https://${GITHUB_HOSTNAME}/login/oauth/authorize?${params.toString()}`;
@@ -122,6 +223,7 @@ const handleAuth = async (request, env) => {
     if (!GITLAB_CLIENT_ID || !GITLAB_CLIENT_SECRET) {
       return outputHTML({
         provider,
+        targetOrigin,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
       });
@@ -132,7 +234,7 @@ const handleAuth = async (request, env) => {
       redirect_uri: `${origin}/callback`,
       response_type: 'code',
       scope: 'api',
-      state: csrfToken,
+      state,
     });
 
     authURL = `https://${GITLAB_HOSTNAME}/oauth/authorize?${params.toString()}`;
@@ -143,10 +245,11 @@ const handleAuth = async (request, env) => {
     status: 302,
     headers: {
       Location: authURL,
+      'Cache-Control': 'no-store',
       // Cookie expires in 10 minutes; Use `SameSite=Lax` to make sure the cookie is sent by the
       // browser after redirect
       'Set-Cookie':
-        `csrf-token=${provider}_${csrfToken}; ` +
+        `csrf-token=${csrfToken}; ` +
         `HttpOnly; Path=/; Max-Age=600; SameSite=Lax; Secure`,
     },
   });
@@ -163,29 +266,10 @@ const handleCallback = async (request, env) => {
   const { origin, searchParams } = new URL(url);
   const { code, state } = Object.fromEntries(searchParams);
 
-  const [, provider, csrfToken] =
-    headers.get('Cookie')?.match(/\bcsrf-token=([a-z-]+?)_([0-9a-f]{32})\b/) ?? [];
-
-  if (!provider || !supportedProviders.includes(provider)) {
-    return outputHTML({
-      error: 'Your Git backend is not supported by the authenticator.',
-      errorCode: 'UNSUPPORTED_BACKEND',
-    });
-  }
-
   if (!code || !state) {
     return outputHTML({
-      provider,
       error: 'Failed to receive an authorization code. Please try again later.',
       errorCode: 'AUTH_CODE_REQUEST_FAILED',
-    });
-  }
-
-  if (!csrfToken || state !== csrfToken) {
-    return outputHTML({
-      provider,
-      error: 'Potential CSRF attack detected. Authentication flow aborted.',
-      errorCode: 'CSRF_DETECTED',
     });
   }
 
@@ -196,7 +280,37 @@ const handleCallback = async (request, env) => {
     GITLAB_CLIENT_ID,
     GITLAB_CLIENT_SECRET,
     GITLAB_HOSTNAME = 'gitlab.com',
+    OAUTH_STATE_SECRET,
   } = env;
+
+  if (!OAUTH_STATE_SECRET) {
+    return outputHTML({
+      error: 'OAuth state signing is not configured.',
+      errorCode: 'MISCONFIGURED_STATE',
+    });
+  }
+
+  const verifiedState = await verifyState(state, OAUTH_STATE_SECRET);
+  if (!verifiedState) {
+    return outputHTML({
+      error: 'Invalid or expired OAuth state. Authentication flow aborted.',
+      errorCode: 'INVALID_STATE',
+    });
+  }
+
+  const { provider, targetOrigin, nonce } = verifiedState;
+  const [, csrfToken] = headers.get('Cookie')?.match(/\bcsrf-token=([0-9a-f]{32})\b/) ?? [];
+  if (
+    !supportedProviders.includes(provider) ||
+    allowedOriginForSite(new URL(targetOrigin).hostname, env.ALLOWED_DOMAINS) !== targetOrigin ||
+    !csrfToken ||
+    csrfToken !== nonce
+  ) {
+    return outputHTML({
+      error: 'Potential CSRF attack detected. Authentication flow aborted.',
+      errorCode: 'CSRF_DETECTED',
+    });
+  }
 
   let tokenURL = '';
   let requestBody = {};
@@ -206,6 +320,7 @@ const handleCallback = async (request, env) => {
     if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
       return outputHTML({
         provider,
+        targetOrigin,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
       });
@@ -216,6 +331,7 @@ const handleCallback = async (request, env) => {
       code,
       client_id: GITHUB_CLIENT_ID,
       client_secret: GITHUB_CLIENT_SECRET,
+      redirect_uri: `${origin}/callback`,
     };
   }
 
@@ -223,6 +339,7 @@ const handleCallback = async (request, env) => {
     if (!GITLAB_CLIENT_ID || !GITLAB_CLIENT_SECRET) {
       return outputHTML({
         provider,
+        targetOrigin,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
       });
@@ -258,6 +375,7 @@ const handleCallback = async (request, env) => {
   if (!response) {
     return outputHTML({
       provider,
+      targetOrigin,
       error: 'Failed to request an access token. Please try again later.',
       errorCode: 'TOKEN_REQUEST_FAILED',
     });
@@ -268,12 +386,22 @@ const handleCallback = async (request, env) => {
   } catch {
     return outputHTML({
       provider,
+      targetOrigin,
       error: 'Server responded with malformed data. Please try again later.',
       errorCode: 'MALFORMED_RESPONSE',
     });
   }
 
-  return outputHTML({ provider, token, error });
+  if (!response.ok || !token) {
+    return outputHTML({
+      provider,
+      targetOrigin,
+      error: error || 'Git provider did not return an access token.',
+      errorCode: 'TOKEN_REQUEST_FAILED',
+    });
+  }
+
+  return outputHTML({ provider, targetOrigin, token });
 };
 
 export default {

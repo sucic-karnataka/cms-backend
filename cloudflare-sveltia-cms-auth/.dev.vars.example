@@ -4,3 +4,4 @@
 
 GITHUB_CLIENT_ID=your_github_oauth_app_client_id
 GITHUB_CLIENT_SECRET=your_github_oauth_app_client_secret
+OAUTH_STATE_SECRET=generate_at_least_32_random_bytes

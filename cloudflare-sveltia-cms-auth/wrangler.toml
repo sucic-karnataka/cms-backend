@@ -1,15 +1,19 @@
 name = "cms-auth"
 main = "src/index.js"
 compatibility_date = "2023-03-24"
+workers_dev = true
+preview_urls = false
 
 [vars]
 # Comma-separated list of allowed site domains.
 # Requests from sites not in this list will be rejected.
-ALLOWED_DOMAINS = "sucic-karnataka.github.io, admin-sucic-karnataka.pages.dev"
+ALLOWED_DOMAINS = "sucic-karnataka.org, admin-sucic-karnataka.pages.dev"
+GITHUB_SCOPE = "public_repo read:user"
 
 # Secrets — set via CLI, never stored in this file:
 #   wrangler secret put GITHUB_CLIENT_ID
 #   wrangler secret put GITHUB_CLIENT_SECRET
+#   wrangler secret put OAUTH_STATE_SECRET
 #
 # GitHub OAuth app callback URL must be set to:
 #   https://cms-auth.sucic-karnataka.workers.dev/callback
